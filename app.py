@@ -163,7 +163,8 @@ def calcular_ev_y_kelly(prob, cuota, banca, fraccion=0.25):
     if not cuota or cuota <= 1.01:
         return None, 0.0
     ev = (prob * cuota) - 1.0
-    if ev > 0.35:
+    # Filtro anti-falsos valores: en ligas reguladas un EV > 15% suele ser sesgo del modelo o cuota errónea
+    if ev > 0.15:
         return None, 0.0
     b = cuota - 1.0
     kelly = ((b * prob) - (1.0 - prob)) / b
@@ -210,14 +211,40 @@ def procesar_partido(p, banca):
     cuotas, casa_usada = obtener_cuotas(fid)
 
     lam_h, lam_a = 1.35, 1.15
+    fuerza_h, fuerza_a = 50.0, 50.0
+
     if pred and pred.get("teams"):
         try:
-            gf_h = float(pred["teams"]["home"]["last_5"]["goals"]["for"]["average"] or 1.3)
-            ga_a = float(pred["teams"]["away"]["last_5"]["goals"]["against"]["average"] or 1.2)
-            gf_a = float(pred["teams"]["away"]["last_5"]["goals"]["for"]["average"] or 1.1)
-            ga_h = float(pred["teams"]["home"]["last_5"]["goals"]["against"]["average"] or 1.2)
-            lam_h = max(0.3, (gf_h * 0.6 + ga_a * 0.4))
-            lam_a = max(0.3, (gf_a * 0.6 + ga_h * 0.4))
+            # 1. Racha reciente (últimos 5 partidos)
+            r_gf_h = float(pred["teams"]["home"]["last_5"]["goals"]["for"]["average"] or 1.3)
+            r_ga_h = float(pred["teams"]["home"]["last_5"]["goals"]["against"]["average"] or 1.2)
+            r_gf_a = float(pred["teams"]["away"]["last_5"]["goals"]["for"]["average"] or 1.1)
+            r_ga_a = float(pred["teams"]["away"]["last_5"]["goals"]["against"]["average"] or 1.2)
+
+            # 2. Rendimiento de toda la temporada (Local en casa vs Visita fuera)
+            t_gf_h = float(pred["teams"]["home"]["league"]["goals"]["for"]["average"]["home"] or r_gf_h)
+            t_ga_h = float(pred["teams"]["home"]["league"]["goals"]["against"]["average"]["home"] or r_ga_h)
+            t_gf_a = float(pred["teams"]["away"]["league"]["goals"]["for"]["average"]["away"] or r_gf_a)
+            t_ga_a = float(pred["teams"]["away"]["league"]["goals"]["against"]["average"]["away"] or r_ga_a)
+
+            # Mezcla: 60% temporada (local/visita) + 40% últimos 5 partidos
+            gf_h = (t_gf_h * 0.60) + (r_gf_h * 0.40)
+            ga_h = (t_ga_h * 0.60) + (r_ga_h * 0.40)
+            gf_a = (t_gf_a * 0.60) + (r_gf_a * 0.40)
+            ga_a = (t_ga_a * 0.60) + (r_ga_a * 0.40)
+
+            lam_h = max(0.35, (gf_h * 0.60) + (ga_a * 0.40))
+            lam_a = max(0.35, (gf_a * 0.60) + (ga_h * 0.40))
+
+            # 3. Ajuste por fuerza global y tabla (comparison.total)
+            comp = pred.get("comparison", {}).get("total", {})
+            if comp.get("home") and comp.get("away"):
+                fuerza_h = float(str(comp["home"]).replace("%", ""))
+                fuerza_a = float(str(comp["away"]).replace("%", ""))
+                factor_h = 0.75 + (fuerza_h / 100.0) * 0.50
+                factor_a = 0.75 + (fuerza_a / 100.0) * 0.50
+                lam_h = max(0.30, lam_h * factor_h)
+                lam_a = max(0.30, lam_a * factor_a)
         except Exception:
             pass
 
@@ -257,7 +284,7 @@ def procesar_partido(p, banca):
         resto = [m for m in base if m["mercado"] not in usados] or base
         riesgo = max(resto, key=lambda x: (x["cuota"] or 0))
 
-    recomendado = valor if (valor["ev"] is not None and valor["ev"] > 0.04 and valor["prob"] >= 0.48) else conservador
+    recomendado = valor if (valor["ev"] is not None and valor["ev"] > 0.03 and valor["prob"] >= 0.50) else conservador
 
     top_mercados = sorted(
         mercados,
@@ -268,7 +295,9 @@ def procesar_partido(p, banca):
     texto_ia = analizar_con_ia(nombre, lam_h, lam_a, recomendado, conservador, valor, riesgo)
 
     return {
-        "nombre": nombre, "casa": casa_usada, "conservador": conservador, "valor": valor,
+        "nombre": nombre,
+        "casa": f"{casa_usada} | Fuerza Global: Local {fuerza_h:.0f}% vs Visita {fuerza_a:.0f}%",
+        "conservador": conservador, "valor": valor,
         "riesgo": riesgo, "recomendado": recomendado, "ia": texto_ia,
         "top_mercados": top_mercados
     }
@@ -357,7 +386,7 @@ def mostrar_resultados(resultados_globales, banca):
 
 # --- INTERFAZ DE USUARIO ---
 st.title("⚽ Mi Pronosticador Cuantitativo + IA")
-st.caption("28 Mercados • Cuotas Betano/Top • Poisson + Dixon-Coles • Valor Esperado (EV) • Kelly (1/4)")
+st.caption("28 Mercados • Cuotas Betano/Top • Temporada + Tabla + Poisson • EV Calibrado • Kelly (1/4)")
 
 with st.sidebar:
     st.header("⚙️ Configuración")
