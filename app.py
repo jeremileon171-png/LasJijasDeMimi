@@ -157,6 +157,9 @@ def calcular_ev_y_kelly(prob, cuota, banca, fraccion=0.25):
     if not cuota or cuota <= 1.01:
         return None, 0.0
     ev = (prob * cuota) - 1.0
+    # Filtro de seguridad: descartar cuotas corruptas o invertidas de la API (EV > 35%)
+    if ev > 0.35:
+        return None, 0.0
     b = cuota - 1.0
     kelly = ((b * prob) - (1.0 - prob)) / b
     stake_pct = max(0.0, min(kelly * fraccion, 0.08))
@@ -164,7 +167,7 @@ def calcular_ev_y_kelly(prob, cuota, banca, fraccion=0.25):
 
 # --- ANÁLISIS CON GEMINI ---
 def analizar_con_ia(partido_nombre, datos_resumen):
-    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent"
+    modelos = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"]
     headers = {
         "Content-Type": "application/json",
         "X-goog-api-key": GEMINI_API_KEY
@@ -175,13 +178,19 @@ Partido: {partido_nombre}
 Mejores mercados detectados por el modelo: {datos_resumen}
 Indica cuál es el mercado más inteligente para jugar, por qué tiene sustento y cuál es el principal riesgo."""
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
-    try:
-        r = requests.post(url, headers=headers, json=payload, timeout=15)
-        if r.status_code == 200:
-            return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        return f"IA no disponible (código {r.status_code}): {r.text[:150]}"
-    except Exception as e:
-        return f"Error al conectar con IA: {e}"
+    ultimo_error = ""
+
+    for modelo in modelos:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=15)
+            if r.status_code == 200:
+                return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            ultimo_error = f"{modelo} ({r.status_code})"
+        except Exception as e:
+            ultimo_error = str(e)
+
+    return f"IA saturada temporalmente ({ultimo_error}). Intenta analizar de nuevo en unos segundos."
 # --- INTERFAZ DE USUARIO ---
 st.title("⚽ Mi Pronosticador Cuantitativo + IA")
 st.caption("32 Mercados • Poisson + Dixon-Coles • Valor Esperado (EV) • Criterio de Kelly (1/4)")
