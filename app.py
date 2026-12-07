@@ -15,22 +15,8 @@ HEADERS_AF = {
     "x-apisports-key": API_FOOTBALL_KEY
 }
 
-# IDs de ligas principales para priorizar en el escáner automático
 LIGAS_TOP = {
-    2,    # UEFA Champions League
-    3,    # UEFA Europa League
-    848,  # UEFA Conference League
-    39,   # Premier League (Inglaterra)
-    140,  # La Liga (España)
-    135,  # Serie A (Italia)
-    78,   # Bundesliga (Alemania)
-    61,   # Ligue 1 (Francia)
-    13,   # Copa Libertadores
-    11,   # Copa Sudamericana
-    71,   # Brasileirão Serie A
-    281,  # Liga 1 (Perú)
-    88,   # Eredivisie (Países Bajos)
-    94,   # Primeira Liga (Portugal)
+    2, 3, 848, 39, 140, 135, 78, 61, 13, 11, 71, 281, 88, 94
 }
 
 # --- FUNCIONES DE API-FOOTBALL ---
@@ -55,8 +41,22 @@ def obtener_cuotas(fixture_id):
     url = f"https://v3.football.api-sports.io/odds?fixture={fixture_id}"
     r = requests.get(url, headers=HEADERS_AF, timeout=15)
     cuotas = {}
+    casa_usada = "Mercado general"
     if r.status_code == 200 and r.json().get("response"):
         bookmakers = r.json()["response"][0].get("bookmakers", [])
+
+        # Priorizar Betano, luego Bet365 y 1xBet
+        def prioridad_casa(bk):
+            nombre = bk.get("name", "").lower()
+            if "betano" in nombre: return 0
+            if "bet365" in nombre: return 1
+            if "1xbet" in nombre: return 2
+            return 3
+
+        bookmakers = sorted(bookmakers, key=prioridad_casa)
+        if bookmakers:
+            casa_usada = bookmakers[0].get("name", "Mercado general")
+
         for bk in bookmakers:
             for bet in bk.get("bets", []):
                 bname = bet["name"]
@@ -101,15 +101,9 @@ def obtener_cuotas(fixture_id):
                     for v in vals:
                         if v["value"] == "Over 0.5": cuotas.setdefault("Visita: Más de 0.5 goles", float(v["odd"]))
                         elif v["value"] == "Over 1.5": cuotas.setdefault("Visita: Más de 1.5 goles", float(v["odd"]))
-                elif bname == "Asian Handicap":
-                    for v in vals:
-                        if v["value"] == "Home -1.5": cuotas.setdefault("Hándicap: Local -1.5", float(v["odd"]))
-                        elif v["value"] == "Home +1.5": cuotas.setdefault("Hándicap: Local +1.5", float(v["odd"]))
-                        elif v["value"] == "Away -1.5": cuotas.setdefault("Hándicap: Visita -1.5", float(v["odd"]))
-                        elif v["value"] == "Away +1.5": cuotas.setdefault("Hándicap: Visita +1.5", float(v["odd"]))
-    return cuotas
+    return cuotas, casa_usada
 
-# --- MOTOR MATEMÁTICO (POISSON + DIXON-COLES + 32 MERCADOS) ---
+# --- MOTOR MATEMÁTICO (POISSON + DIXON-COLES + 28 MERCADOS SIN HÁNDICAPS) ---
 def dixon_coles_tau(x, y, lam, mu, rho=-0.10):
     if x == 0 and y == 0: return 1 - (lam * mu * rho)
     if x == 0 and y == 1: return 1 + (lam * rho)
@@ -157,10 +151,6 @@ def calcular_probabilidades(lam_home, lam_away):
         "Local: Más de 1.5 goles": float(np.sum(m[2:, :])),
         "Visita: Más de 0.5 goles": float(1.0 - np.sum(m[:, 0])),
         "Visita: Más de 1.5 goles": float(np.sum(m[:, 2:])),
-        "Hándicap: Local -1.5": float(sum(m[i, j] for i in range(max_g) for j in range(max_g) if i - j >= 2)),
-        "Hándicap: Local +1.5": float(sum(m[i, j] for i in range(max_g) for j in range(max_g) if j - i <= 1)),
-        "Hándicap: Visita -1.5": float(sum(m[i, j] for i in range(max_g) for j in range(max_g) if j - i >= 2)),
-        "Hándicap: Visita +1.5": float(sum(m[i, j] for i in range(max_g) for j in range(max_g) if i - j <= 1)),
         "1er Tiempo: Más de 0.5 goles": p_1t_over05,
         "1er Tiempo: Menos de 1.5 goles": p_1t_under15,
         "Combo: 1X y Más de 1.5": float(sum(m[i, j] for i in range(max_g) for j in range(max_g) if i >= j and i + j >= 2)),
@@ -217,7 +207,7 @@ def procesar_partido(p, banca):
     nombre = f"{p['teams']['home']['name']} vs {p['teams']['away']['name']} ({p['league']['name']})"
     fid = p["fixture"]["id"]
     pred = obtener_prediccion_y_stats(fid)
-    cuotas = obtener_cuotas(fid)
+    cuotas, casa_usada = obtener_cuotas(fid)
 
     lam_h, lam_a = 1.35, 1.15
     if pred and pred.get("teams"):
@@ -244,14 +234,28 @@ def procesar_partido(p, banca):
     con_cuota = [m for m in mercados if m["cuota"]]
     base = con_cuota if con_cuota else mercados
 
+    # 1. Apuesta Segura: alta probabilidad con cuota jugable (>= 1.22)
     cand_cons = [m for m in base if (m["cuota"] or 0) >= 1.22] or base
     conservador = max(cand_cons, key=lambda x: x["prob"])
 
-    con_ev = [m for m in base if m["ev"] is not None]
-    valor = max(con_ev, key=lambda x: x["ev"]) if con_ev else conservador
+    # 2. Mejor Valor (EV): distinta a la segura, priorizando cuotas jugables (1.40 a 2.80)
+    con_ev = [m for m in base if m["ev"] is not None and m["mercado"] != conservador["mercado"]]
+    ev_rango_medio = [m for m in con_ev if 1.40 <= (m["cuota"] or 0) <= 2.80]
+    if ev_rango_medio:
+        valor = max(ev_rango_medio, key=lambda x: x["ev"])
+    elif con_ev:
+        valor = max(con_ev, key=lambda x: x["ev"])
+    else:
+        valor = conservador
 
-    cand_riesgo = [m for m in con_ev if (m["cuota"] or 0) >= 2.15]
-    riesgo = max(cand_riesgo, key=lambda x: x["ev"]) if cand_riesgo else valor
+    # 3. Apuesta Arriesgada: cuota >= 2.15 y distinta a Segura y a Valor
+    usados = {conservador["mercado"], valor["mercado"]}
+    cand_riesgo = [m for m in base if m["ev"] is not None and (m["cuota"] or 0) >= 2.15 and m["mercado"] not in usados]
+    if cand_riesgo:
+        riesgo = max(cand_riesgo, key=lambda x: x["ev"])
+    else:
+        resto = [m for m in base if m["mercado"] not in usados] or base
+        riesgo = max(resto, key=lambda x: (x["cuota"] or 0))
 
     recomendado = valor if (valor["ev"] is not None and valor["ev"] > 0.04 and valor["prob"] >= 0.48) else conservador
 
@@ -264,7 +268,7 @@ def procesar_partido(p, banca):
     texto_ia = analizar_con_ia(nombre, lam_h, lam_a, recomendado, conservador, valor, riesgo)
 
     return {
-        "nombre": nombre, "conservador": conservador, "valor": valor,
+        "nombre": nombre, "casa": casa_usada, "conservador": conservador, "valor": valor,
         "riesgo": riesgo, "recomendado": recomendado, "ia": texto_ia,
         "top_mercados": top_mercados
     }
@@ -315,6 +319,7 @@ def mostrar_resultados(resultados_globales, banca):
         etiqueta_rec = "🛡️ Conservadora" if rec["prob"] >= 0.65 else ("💎 De Valor" if (rec["ev"] or 0) > 0.04 else "⚖️ Equilibrada")
 
         with st.expander(f"⚽ {res['nombre']} — Recomendado: {rec['mercado']} ({etiqueta_rec})", expanded=True):
+            st.caption(f"🏦 Cuotas priorizadas desde: **{res['casa']}**")
             c1, c2, c3 = st.columns(3)
 
             with c1:
@@ -352,7 +357,7 @@ def mostrar_resultados(resultados_globales, banca):
 
 # --- INTERFAZ DE USUARIO ---
 st.title("⚽ Mi Pronosticador Cuantitativo + IA")
-st.caption("32 Mercados • Poisson + Dixon-Coles • Valor Esperado (EV) • Criterio de Kelly (1/4)")
+st.caption("28 Mercados • Cuotas Betano/Top • Poisson + Dixon-Coles • Valor Esperado (EV) • Kelly (1/4)")
 
 with st.sidebar:
     st.header("⚙️ Configuración")
@@ -373,7 +378,6 @@ with tab1:
     cant_escanear = st.slider("¿Cuántos partidos destacados escanear?", min_value=3, max_value=8, value=5)
 
     if st.button("🔥 Buscar la Mejor Apuesta del Día", type="primary"):
-        # Filtrar partidos que aún no han terminado y priorizar ligas top
         pendientes = [p for p in partidos if p["fixture"]["status"]["short"] in ("NS", "TBD", "1H")] or partidos
         top_partidos = [p for p in pendientes if p["league"]["id"] in LIGAS_TOP]
         otros_partidos = [p for p in pendientes if p["league"]["id"] not in LIGAS_TOP]
@@ -411,5 +415,7 @@ with tab2:
         resultados_manual = []
         for nombre in seleccionados:
             with st.spinner(f"Analizando {nombre}..."):
+                resultados_manual.append(procesar_partido(opciones[nombre], banca))
+        mostrar_resultados(resultados_manual, banca)
                 resultados_manual.append(procesar_partido(opciones[nombre], banca))
         mostrar_resultados(resultados_manual, banca)
