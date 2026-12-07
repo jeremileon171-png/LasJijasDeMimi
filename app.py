@@ -417,5 +417,3 @@ with tab2:
             with st.spinner(f"Analizando {nombre}..."):
                 resultados_manual.append(procesar_partido(opciones[nombre], banca))
         mostrar_resultados(resultados_manual, banca)
-                resultados_manual.append(procesar_partido(opciones[nombre], banca))
-        mostrar_resultados(resultados_manual, banca)
