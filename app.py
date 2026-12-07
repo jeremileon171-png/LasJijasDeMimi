@@ -15,6 +15,24 @@ HEADERS_AF = {
     "x-apisports-key": API_FOOTBALL_KEY
 }
 
+# IDs de ligas principales para priorizar en el escáner automático
+LIGAS_TOP = {
+    2,    # UEFA Champions League
+    3,    # UEFA Europa League
+    848,  # UEFA Conference League
+    39,   # Premier League (Inglaterra)
+    140,  # La Liga (España)
+    135,  # Serie A (Italia)
+    78,   # Bundesliga (Alemania)
+    61,   # Ligue 1 (Francia)
+    13,   # Copa Libertadores
+    11,   # Copa Sudamericana
+    71,   # Brasileirão Serie A
+    281,  # Liga 1 (Perú)
+    88,   # Eredivisie (Países Bajos)
+    94,   # Primeira Liga (Portugal)
+}
+
 # --- FUNCIONES DE API-FOOTBALL ---
 @st.cache_data(ttl=3600)
 def obtener_partidos(fecha_str):
@@ -91,7 +109,7 @@ def obtener_cuotas(fixture_id):
                         elif v["value"] == "Away +1.5": cuotas.setdefault("Hándicap: Visita +1.5", float(v["odd"]))
     return cuotas
 
-# --- MOTOR MATEMÁTICO (POISSON + DIXON-COLES + 26 MERCADOS) ---
+# --- MOTOR MATEMÁTICO (POISSON + DIXON-COLES + 32 MERCADOS) ---
 def dixon_coles_tau(x, y, lam, mu, rho=-0.10):
     if x == 0 and y == 0: return 1 - (lam * mu * rho)
     if x == 0 and y == 1: return 1 + (lam * rho)
@@ -112,12 +130,11 @@ def calcular_probabilidades(lam_home, lam_away):
     p_away = float(np.sum(np.triu(m, 1)))
     p_sin_emp = max(p_home + p_away, 1e-6)
 
-    # 1er tiempo (aprox 44% de los goles ocurren en el 1T)
     lam_1t = (lam_home + lam_away) * 0.44
     p_1t_over05 = float(1.0 - poisson.pmf(0, lam_1t))
     p_1t_under15 = float(poisson.cdf(1, lam_1t))
 
-    probs = {
+    return {
         "Gana Local (1)": p_home,
         "Empate (X)": p_draw,
         "Gana Visita (2)": p_away,
@@ -151,13 +168,11 @@ def calcular_probabilidades(lam_home, lam_away):
         "Combo: X2 y Más de 1.5": float(sum(m[i, j] for i in range(max_g) for j in range(max_g) if j >= i and i + j >= 2)),
         "Combo: Ambos Anotan y +2.5": float(sum(m[i, j] for i in range(1, max_g) for j in range(1, max_g) if i + j >= 3)),
     }
-    return probs
 
 def calcular_ev_y_kelly(prob, cuota, banca, fraccion=0.25):
     if not cuota or cuota <= 1.01:
         return None, 0.0
     ev = (prob * cuota) - 1.0
-    # Filtro de seguridad: descartar cuotas corruptas o invertidas de la API (EV > 35%)
     if ev > 0.35:
         return None, 0.0
     b = cuota - 1.0
@@ -165,150 +180,112 @@ def calcular_ev_y_kelly(prob, cuota, banca, fraccion=0.25):
     stake_pct = max(0.0, min(kelly * fraccion, 0.08))
     return ev, round(banca * stake_pct, 2)
 
-# --- ANÁLISIS CON GEMINI ---
-def analizar_con_ia(partido_nombre, datos_resumen):
-    modelos = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"]
+# --- ANÁLISIS CON GEMINI + RESPALDO AUTOMÁTICO ---
+def analizar_con_ia(partido_nombre, lam_h, lam_a, rec, cons, val, riesgo):
+    modelos = ["gemini-2.5-flash-lite", "gemini-2.0-flash-lite", "gemini-2.5-flash", "gemini-flash-latest"]
     headers = {
         "Content-Type": "application/json",
         "X-goog-api-key": GEMINI_API_KEY
     }
-    prompt = f"""Eres un analista deportivo cuantitativo experto en apuestas de fútbol.
-Analiza este partido en máximo 3 líneas directas, claras y en español:
-Partido: {partido_nombre}
-Mejores mercados detectados por el modelo: {datos_resumen}
-Indica cuál es el mercado más inteligente para jugar, por qué tiene sustento y cuál es el principal riesgo."""
+    prompt = f"""Eres un analista deportivo. Explica este partido en máximo 3 líneas directas y fáciles de entender en español:
+Partido: {partido_nombre} (Goles esperados: Local {lam_h:.2f} vs Visita {lam_a:.2f}).
+Opción recomendada: {rec['mercado']} (Probabilidad {rec['prob']*100:.0f}%, Cuota {rec['cuota'] or 'N/D'}).
+Opción segura: {cons['mercado']} ({cons['prob']*100:.0f}%). Opción arriesgada: {riesgo['mercado']} (@{riesgo['cuota'] or 'N/D'}).
+Di claramente si la recomendada es conservadora, de valor o arriesgada, por qué conviene y cuál es el riesgo."""
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
-    ultimo_error = ""
 
     for modelo in modelos:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
         try:
-            r = requests.post(url, headers=headers, json=payload, timeout=15)
+            r = requests.post(url, headers=headers, json=payload, timeout=12)
             if r.status_code == 200:
                 return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            ultimo_error = f"{modelo} ({r.status_code})"
-        except Exception as e:
-            ultimo_error = str(e)
+        except Exception:
+            pass
 
-    return f"IA saturada temporalmente ({ultimo_error}). Intenta analizar de nuevo en unos segundos."
-# --- INTERFAZ DE USUARIO ---
-st.title("⚽ Mi Pronosticador Cuantitativo + IA")
-st.caption("32 Mercados • Poisson + Dixon-Coles • Valor Esperado (EV) • Criterio de Kelly (1/4)")
+    tipo = "conservadora (alta probabilidad de acierto)" if rec["prob"] >= 0.65 else (
+        "de valor (la cuota paga más de lo que indican las estadísticas)" if (rec["ev"] or 0) > 0.04 else "equilibrada"
+    )
+    return (
+        f"El modelo proyecta {lam_h:.2f} goles para el local y {lam_a:.2f} para la visita. "
+        f"La jugada recomendada (**{rec['mercado']}**) es una apuesta **{tipo}**, con un {rec['prob']*100:.1f}% de probabilidad estimada. "
+        f"Si buscas ir a lo más seguro, considera **{cons['mercado']}** ({cons['prob']*100:.1f}%)."
+    )
 
-with st.sidebar:
-    st.header("⚙️ Configuración")
-    banca = st.number_input("Tu Banca actual (S/)", min_value=10.0, value=100.0, step=10.0)
-    fecha_sel = st.date_input("Fecha de partidos", value=date.today())
-    st.info("💡 Plan gratuito de API-Football: 100 consultas/día. Selecciona solo los partidos que te interesen analizar.")
+# --- FUNCIÓN CENTRAL PARA ANALIZAR UN PARTIDO ---
+def procesar_partido(p, banca):
+    nombre = f"{p['teams']['home']['name']} vs {p['teams']['away']['name']} ({p['league']['name']})"
+    fid = p["fixture"]["id"]
+    pred = obtener_prediccion_y_stats(fid)
+    cuotas = obtener_cuotas(fid)
 
-partidos = obtener_partidos(fecha_sel.strftime("%Y-%m-%d"))
+    lam_h, lam_a = 1.35, 1.15
+    if pred and pred.get("teams"):
+        try:
+            gf_h = float(pred["teams"]["home"]["last_5"]["goals"]["for"]["average"] or 1.3)
+            ga_a = float(pred["teams"]["away"]["last_5"]["goals"]["against"]["average"] or 1.2)
+            gf_a = float(pred["teams"]["away"]["last_5"]["goals"]["for"]["average"] or 1.1)
+            ga_h = float(pred["teams"]["home"]["last_5"]["goals"]["against"]["average"] or 1.2)
+            lam_h = max(0.3, (gf_h * 0.6 + ga_a * 0.4))
+            lam_a = max(0.3, (gf_a * 0.6 + ga_h * 0.4))
+        except Exception:
+            pass
 
-if not partidos:
-    st.warning("No se encontraron partidos para esta fecha o se alcanzó el límite diario de la API.")
-    st.stop()
+    probs = calcular_probabilidades(lam_h, lam_a)
+    mercados = []
+    for m_nombre, prob in probs.items():
+        cuota = cuotas.get(m_nombre)
+        ev, stake = calcular_ev_y_kelly(prob, cuota, banca)
+        mercados.append({
+            "partido": nombre, "mercado": m_nombre, "prob": prob,
+            "cuota": cuota, "ev": ev, "stake": stake
+        })
 
-ligas = sorted(list(set(f"{p['league']['country']} - {p['league']['name']}" for p in partidos)))
-liga_sel = st.selectbox("Filtrar por Liga (opcional)", ["Todas las ligas"] + ligas)
+    con_cuota = [m for m in mercados if m["cuota"]]
+    base = con_cuota if con_cuota else mercados
 
-partidos_filtrados = partidos if liga_sel == "Todas las ligas" else [
-    p for p in partidos if f"{p['league']['country']} - {p['league']['name']}" == liga_sel
-]
+    cand_cons = [m for m in base if (m["cuota"] or 0) >= 1.22] or base
+    conservador = max(cand_cons, key=lambda x: x["prob"])
 
-opciones = {
-    f"{p['teams']['home']['name']} vs {p['teams']['away']['name']} ({p['league']['name']})": p
-    for p in partidos_filtrados
-}
+    con_ev = [m for m in base if m["ev"] is not None]
+    valor = max(con_ev, key=lambda x: x["ev"]) if con_ev else conservador
 
-seleccionados = st.multiselect(
-    "Elige los partidos a analizar (recomendado: 2 a 6 partidos):",
-    options=list(opciones.keys())
-)
+    cand_riesgo = [m for m in con_ev if (m["cuota"] or 0) >= 2.15]
+    riesgo = max(cand_riesgo, key=lambda x: x["ev"]) if cand_riesgo else valor
 
-if st.button("🚀 Analizar Partidos Seleccionados", type="primary") and seleccionados:
-    resultados_globales = []
+    recomendado = valor if (valor["ev"] is not None and valor["ev"] > 0.04 and valor["prob"] >= 0.48) else conservador
 
-    for nombre in seleccionados:
-        p = opciones[nombre]
-        fid = p["fixture"]["id"]
+    top_mercados = sorted(
+        mercados,
+        key=lambda x: (x["ev"] if x["ev"] is not None else -0.5) + x["prob"] * 0.6,
+        reverse=True
+    )[:8]
 
-        with st.spinner(f"Analizando {nombre} en 32 mercados..."):
-            pred = obtener_prediccion_y_stats(fid)
-            cuotas = obtener_cuotas(fid)
+    texto_ia = analizar_con_ia(nombre, lam_h, lam_a, recomendado, conservador, valor, riesgo)
 
-            lam_h, lam_a = 1.35, 1.15
-            if pred and pred.get("teams"):
-                try:
-                    gf_h = float(pred["teams"]["home"]["last_5"]["goals"]["for"]["average"] or 1.3)
-                    ga_a = float(pred["teams"]["away"]["last_5"]["goals"]["against"]["average"] or 1.2)
-                    gf_a = float(pred["teams"]["away"]["last_5"]["goals"]["for"]["average"] or 1.1)
-                    ga_h = float(pred["teams"]["home"]["last_5"]["goals"]["against"]["average"] or 1.2)
-                    lam_h = max(0.3, (gf_h * 0.6 + ga_a * 0.4))
-                    lam_a = max(0.3, (gf_a * 0.6 + ga_h * 0.4))
-                except Exception:
-                    pass
+    return {
+        "nombre": nombre, "conservador": conservador, "valor": valor,
+        "riesgo": riesgo, "recomendado": recomendado, "ia": texto_ia,
+        "top_mercados": top_mercados
+    }
 
-            probs = calcular_probabilidades(lam_h, lam_a)
-
-            mercados = []
-            for m_nombre, prob in probs.items():
-                cuota = cuotas.get(m_nombre)
-                ev, stake = calcular_ev_y_kelly(prob, cuota, banca)
-                mercados.append({
-                    "partido": nombre, "mercado": m_nombre, "prob": prob,
-                    "cuota": cuota, "ev": ev, "stake": stake
-                })
-
-            con_cuota = [m for m in mercados if m["cuota"]]
-            base = con_cuota if con_cuota else mercados
-
-            # Conservador: alta probabilidad con cuota jugable (>= 1.22)
-            cand_cons = [m for m in base if (m["cuota"] or 0) >= 1.22] or base
-            conservador = max(cand_cons, key=lambda x: x["prob"])
-
-            # Valor: mejor EV positivo
-            con_ev = [m for m in base if m["ev"] is not None]
-            valor = max(con_ev, key=lambda x: x["ev"]) if con_ev else conservador
-
-            # Riesgo: cuota >= 2.15 con mejor EV
-            cand_riesgo = [m for m in con_ev if (m["cuota"] or 0) >= 2.15]
-            riesgo = max(cand_riesgo, key=lambda x: x["ev"]) if cand_riesgo else valor
-
-            # Mejor opción recomendada
-            recomendado = valor if (valor["ev"] is not None and valor["ev"] > 0.04 and valor["prob"] >= 0.42) else conservador
-
-            # Top 8 mercados para tabla y para darle contexto a la IA
-            top_mercados = sorted(
-                mercados,
-                key=lambda x: (x["ev"] if x["ev"] is not None else -0.5) + x["prob"] * 0.6,
-                reverse=True
-            )[:8]
-
-            resumen_ia = f"xG Local {lam_h:.2f} vs Visita {lam_a:.2f}. Top opciones: " + ", ".join(
-                [f"{m['mercado']} (Prob {m['prob']*100:.0f}%, Cuota {m['cuota'] or 'N/D'})" for m in top_mercados[:4]]
-            )
-            texto_ia = analizar_con_ia(nombre, resumen_ia)
-
-            resultados_globales.append({
-                "nombre": nombre, "conservador": conservador, "valor": valor,
-                "riesgo": riesgo, "recomendado": recomendado, "ia": texto_ia,
-                "top_mercados": top_mercados
-            })
-
-    # --- PICK DESTACADO Y COMBINADA RAZONABLE ---
+# --- FUNCIÓN PARA MOSTRAR RESULTADOS EN PANTALLA ---
+def mostrar_resultados(resultados_globales, banca):
     st.divider()
     col1, col2 = st.columns(2)
 
     with col1:
         destacado = max(
             resultados_globales,
-            key=lambda x: (x["recomendado"]["ev"] or 0) + x["recomendado"]["prob"] * 0.5
+            key=lambda x: (x["recomendado"]["prob"] * 0.7) + ((x["recomendado"]["ev"] or 0) * 0.8)
         )
         rec = destacado["recomendado"]
         ev_txt = f"{rec['ev']*100:+.1f}%" if rec["ev"] is not None else "N/D"
-        st.success(f"### ⭐ Pick Destacado del Día\n**{destacado['nombre']}**\n\n"
+        tipo_dest = "🛡️ Apuesta Segura" if rec["prob"] >= 0.65 else "💎 Oportunidad de Valor"
+        st.success(f"### 🏆 Mejor Apuesta del Día ({tipo_dest})\n**{destacado['nombre']}**\n\n"
                    f"**Jugada:** {rec['mercado']} | **Cuota:** {rec['cuota'] or 'N/D'}\n\n"
-                   f"**Probabilidad:** {rec['prob']*100:.1f}% | **EV:** {ev_txt}\n\n"
-                   f"**Stake sugerido (1/4 Kelly):** S/ {rec['stake']:.2f}")
+                   f"**Probabilidad de ganar:** {rec['prob']*100:.1f}% | **Ventaja (EV):** {ev_txt}\n\n"
+                   f"**Monto sugerido (1/4 Kelly):** S/ {rec['stake']:.2f}")
 
     with col2:
         seguros = sorted(
@@ -321,23 +298,45 @@ if st.button("🚀 Analizar Partidos Seleccionados", type="primary") and selecci
             _, stake_comb = calcular_ev_y_kelly(prob_comb, cuota_comb, banca, fraccion=0.15)
             stake_comb = max(round(banca * 0.02, 2), stake_comb)
             lista_txt = "\n".join([f"- {s['partido']} → **{s['mercado']}** (@{s['cuota']})" for s in seguros])
-            st.info(f"### 🎟️ Combinada Razonable\n{lista_txt}\n\n"
+            st.info(f"### 🎟️ Combinada Razonable (Más Seguras)\n{lista_txt}\n\n"
                     f"**Cuota Total:** {cuota_comb:.2f} | **Prob. Conjunta:** {prob_comb*100:.1f}%\n\n"
-                    f"**Stake sugerido:** S/ {stake_comb:.2f}")
+                    f"**Monto sugerido:** S/ {stake_comb:.2f}")
         else:
-            st.info("### 🎟️ Combinada Razonable\nSelecciona al menos 2 partidos con cuotas disponibles para armar un ticket.")
+            st.info("### 🎟️ Combinada Razonable\nSe necesitan al menos 2 partidos con cuotas disponibles para armar un ticket.")
 
-    # --- TARJETAS POR PARTIDO ---
     st.divider()
     st.subheader("📊 Análisis Detallado por Partido")
     for res in resultados_globales:
-        with st.expander(f"⚽ {res['nombre']} — Recomendado: {res['recomendado']['mercado']}", expanded=True):
+        rec = res["recomendado"]
+        cons = res["conservador"]
+        val = res["valor"]
+        ries = res["riesgo"]
+
+        etiqueta_rec = "🛡️ Conservadora" if rec["prob"] >= 0.65 else ("💎 De Valor" if (rec["ev"] or 0) > 0.04 else "⚖️ Equilibrada")
+
+        with st.expander(f"⚽ {res['nombre']} — Recomendado: {rec['mercado']} ({etiqueta_rec})", expanded=True):
             c1, c2, c3 = st.columns(3)
-            c1.metric("🛡️ Conservador", res["conservador"]["mercado"], f"{res['conservador']['prob']*100:.1f}% (@{res['conservador']['cuota'] or 'N/D'})")
-            ev_v = f"EV: {res['valor']['ev']*100:+.1f}%" if res["valor"]["ev"] is not None else "Sin cuota"
-            c2.metric("💎 Valor (EV)", res["valor"]["mercado"], f"{ev_v} (@{res['valor']['cuota'] or 'N/D'})")
-            c3.metric("🔥 Riesgo", res["riesgo"]["mercado"], f"{res['riesgo']['prob']*100:.1f}% (@{res['riesgo']['cuota'] or 'N/D'})")
-            st.markdown(f"**🤖 Análisis IA:** {res['ia']}")
+
+            with c1:
+                st.markdown("#### 🛡️ Apuesta Segura")
+                st.markdown(f"**{cons['mercado']}**")
+                st.caption(f"Probabilidad: **{cons['prob']*100:.1f}%** | Cuota: **@{cons['cuota'] or 'N/D'}**")
+                st.info("Alta probabilidad de acierto. Ideal para asegurar o meter en una combinada.")
+
+            with c2:
+                st.markdown("#### 💎 Mejor Valor (EV)")
+                st.markdown(f"**{val['mercado']}**")
+                ev_v = f"{val['ev']*100:+.1f}%" if val["ev"] is not None else "Sin cuota"
+                st.caption(f"Ventaja (EV): **{ev_v}** | Cuota: **@{val['cuota'] or 'N/D'}**")
+                st.success("La casa paga más de lo que debería según las estadísticas del partido.")
+
+            with c3:
+                st.markdown("#### 🔥 Apuesta Arriesgada")
+                st.markdown(f"**{ries['mercado']}**")
+                st.caption(f"Probabilidad: **{ries['prob']*100:.1f}%** | Cuota: **@{ries['cuota'] or 'N/D'}**")
+                st.warning("Menor probabilidad de acierto, pero cuota alta si se da la sorpresa. Jugar monto bajo.")
+
+            st.markdown(f"**🤖 Veredicto y Análisis:** {res['ia']}")
 
             df_top = pd.DataFrame([
                 {
@@ -350,3 +349,67 @@ if st.button("🚀 Analizar Partidos Seleccionados", type="primary") and selecci
                 for m in res["top_mercados"]
             ])
             st.dataframe(df_top, use_container_width=True, hide_index=True)
+
+# --- INTERFAZ DE USUARIO ---
+st.title("⚽ Mi Pronosticador Cuantitativo + IA")
+st.caption("32 Mercados • Poisson + Dixon-Coles • Valor Esperado (EV) • Criterio de Kelly (1/4)")
+
+with st.sidebar:
+    st.header("⚙️ Configuración")
+    banca = st.number_input("Tu Banca actual (S/)", min_value=10.0, value=100.0, step=10.0)
+    fecha_sel = st.date_input("Fecha de partidos", value=date.today())
+    st.info("💡 Plan gratuito de API-Football: 100 consultas/día. Cada partido analizado consume 2 consultas.")
+
+partidos = obtener_partidos(fecha_sel.strftime("%Y-%m-%d"))
+
+if not partidos:
+    st.warning("No se encontraron partidos para esta fecha o se alcanzó el límite diario de la API.")
+    st.stop()
+
+tab1, tab2 = st.tabs(["🏆 Mejor Apuesta del Día (Automático)", "🔍 Elegir Partidos Manualmente"])
+
+with tab1:
+    st.markdown("Escanea automáticamente los partidos más destacados de hoy (priorizando las grandes ligas) para encontrar **la apuesta con mayor probabilidad de ganar** y armar una combinada segura.")
+    cant_escanear = st.slider("¿Cuántos partidos destacados escanear?", min_value=3, max_value=8, value=5)
+
+    if st.button("🔥 Buscar la Mejor Apuesta del Día", type="primary"):
+        # Filtrar partidos que aún no han terminado y priorizar ligas top
+        pendientes = [p for p in partidos if p["fixture"]["status"]["short"] in ("NS", "TBD", "1H")] or partidos
+        top_partidos = [p for p in pendientes if p["league"]["id"] in LIGAS_TOP]
+        otros_partidos = [p for p in pendientes if p["league"]["id"] not in LIGAS_TOP]
+        cola = (top_partidos + otros_partidos)[:cant_escanear]
+
+        resultados_auto = []
+        barra = st.progress(0)
+        for idx, p in enumerate(cola):
+            nombre_corto = f"{p['teams']['home']['name']} vs {p['teams']['away']['name']}"
+            with st.spinner(f"Escaneando ({idx+1}/{len(cola)}): {nombre_corto}..."):
+                resultados_auto.append(procesar_partido(p, banca))
+            barra.progress((idx + 1) / len(cola))
+
+        mostrar_resultados(resultados_auto, banca)
+
+with tab2:
+    ligas = sorted(list(set(f"{p['league']['country']} - {p['league']['name']}" for p in partidos)))
+    liga_sel = st.selectbox("Filtrar por Liga (opcional)", ["Todas las ligas"] + ligas)
+
+    partidos_filtrados = partidos if liga_sel == "Todas las ligas" else [
+        p for p in partidos if f"{p['league']['country']} - {p['league']['name']}" == liga_sel
+    ]
+
+    opciones = {
+        f"{p['teams']['home']['name']} vs {p['teams']['away']['name']} ({p['league']['name']})": p
+        for p in partidos_filtrados
+    }
+
+    seleccionados = st.multiselect(
+        "Elige los partidos a analizar (recomendado: 2 a 6 partidos):",
+        options=list(opciones.keys())
+    )
+
+    if st.button("🚀 Analizar Partidos Seleccionados", type="primary") and seleccionados:
+        resultados_manual = []
+        for nombre in seleccionados:
+            with st.spinner(f"Analizando {nombre}..."):
+                resultados_manual.append(procesar_partido(opciones[nombre], banca))
+        mostrar_resultados(resultados_manual, banca)
